@@ -184,13 +184,13 @@ class BtorPrgm:
                     int(args[0])
                 )
             elif op == "bad":
-                ty = int(ty)
+                trigger = int(ty)
                 self.assertion = idx
-                pfn = lambda p, s, sp, ty=ty, idx=idx: sp.update(idx, p[ty](p, s, sp))
-                self.deps[idx] = self.deps[ty]
+                pfn = lambda p, s, sp, trigger=trigger, idx=idx: sp.update(idx, p[trigger](p, s, sp))
+                self.deps[idx] = self.deps[trigger]
                 self.nexts[idx] = idx
                 bv1 = slv.solver.mkBitVectorSort(1)
-                self._make_state["bad"] = lambda p, s, ty=ty, name=name, idx=idx: s.update(
+                self._make_state["bad"] = lambda p, s, trigger=None, name=None, idx=idx: s.update(
                     idx, SolverTerm(slv, slv.solver.mkConst(bv1, "bad"))
                 )
             elif op in ["const", "constd", "consth"]:

@@ -46,44 +46,45 @@ def expand_concrete_example(f1: str, f2: str, starting_cycle: int, state: BtorSt
     with open(f1, "r") as trace1:
         trace1_json_temp = json.load(trace1)["examples"]
         current_state = {}
-        for key, value in trace1_json_temp.items():
+        for cycle, snapshot in trace1_json_temp.items():
             # recover to complete states
-            for subkey, subv in value.items():
-                current_state[subkey] = int(subv, 2)
-            if int(key) >= starting_cycle and int(key) < starting_cycle + 12:
+            for reg_name, reg_value in snapshot.items():
+                current_state[reg_name] = int(reg_value, 2)
+            
+            if int(cycle) >= starting_cycle and int(cycle) < starting_cycle + 12:
                 annotated_states = {}
-                for subkey, subv in current_state.items():
-                    if subkey in state.varmap:
-                        varname = subkey
+                for reg_name, reg_value in current_state.items():
+                    if reg_name in state.varmap:
+                        varname = reg_name
                         var_idx = state.index_of(varname)
                     else:
                         try:
-                            varname = f"gold.{subkey}"
+                            varname = f"gold.{reg_name}"
                             var_idx = state.index_of(varname)
                         except KeyError:
                             continue
-                    annotated_states[var_idx] = subv
+                    annotated_states[var_idx] = reg_value
                 result.append(annotated_states)
 
     with open(f2, "r") as trace2:
         trace2_json_temp = json.load(trace2)["examples"]
         current_state = {}
-        for key, value in trace2_json_temp.items():
-            for subkey, subv in value.items():
-                current_state[subkey] = int(subv, 2)
-            if int(key) >= starting_cycle and int(key) < starting_cycle + 12:
-                index = int(key) - starting_cycle
-                for subkey, subv in current_state.items():
-                    if subkey in state.varmap:
-                        varname = subkey
+        for cycle, snapshot in trace2_json_temp.items():
+            for reg_name, reg_value in snapshot.items():
+                current_state[reg_name] = int(reg_value, 2)
+            if int(cycle) >= starting_cycle and int(cycle) < starting_cycle + 12:
+                index = int(cycle) - starting_cycle
+                for reg_name, reg_value in current_state.items():
+                    if reg_name in state.varmap:
+                        varname = reg_name
                         var_idx = state.index_of(varname)
                     else:
                         try:
-                            varname = f"gate.{subkey}"
+                            varname = f"gate.{reg_name}"
                             var_idx = state.index_of(varname)
                         except KeyError:
                             continue
-                    result[index // 2][var_idx] = subv
+                    result[index // 2][var_idx] = reg_value
 
     result_concrete_examples = [ConcreteExample(x) for x in result]
     return result_concrete_examples
@@ -123,14 +124,14 @@ async def synthesize_target_async(
     
     # Connect to redis database for results
     # TODO: Allow this to take host and port as arguments
-    result_map = redis.Redis(host=redis_host, port=REDIS_PORT)
+    redis_db = redis.Redis(host=redis_host, port=REDIS_PORT)
 
     mongo_client = AsyncIOMotorClient(MONGO_URL)
-    db = mongo_client['veloct-stats']
-    collection = db[MONGO_COLLECTION]
+    mongo_db = mongo_client['veloct-stats']
+    mongo_collection = mongo_db[MONGO_COLLECTION]
     awaitables = []
 
-    awaitables.append(add_telementry_record(collection, predicate, 'start', time.time()))
+    awaitables.append(add_telementry_record(mongo_collection, predicate, 'start', time.time()))
     
     root = logger.getLogger()
     root.setLevel(DEBUG_LEVEL)
@@ -149,7 +150,7 @@ async def synthesize_target_async(
         key = str(predicate)
         result_map[key] = result
 
-    def init(prgm: BtorPrgm) -> Tuple[BtorPrgm, BtorState, BtorState]:
+    def init(prgm: str) -> Tuple[BtorPrgm, BtorState, BtorState]:
         solver = Solver(
             **{
                "sygus": "true", 
@@ -227,7 +228,7 @@ async def synthesize_target_async(
         for varl, varr in paired_deps:
             pred = EqPred(varl, varr)
 
-            if does_predicate_not_hold(result_map, pred):
+            if does_predicate_not_hold(redis_db, pred):
                 neq_set.append((varl, varr))
             elif any(
                 [
@@ -258,15 +259,17 @@ async def synthesize_target_async(
             if get_var_sort(pred.lvar, state).getBitVectorSize() != 32:
                 continue
             # XXX: HACK
-            if pred.lvar in [2812, 2658]:
+            if pred.lvar in [2812, 2658]: # exclude scoreboard _id_stall_fpu_r[31:0], _r[31:0]
                 continue
             # Check if all the examples satisfy the predicate
             safe_pred = IsSafeInstrPred(pred.lvar)
-            if any([not pexample.does_predicate_hold(safe_pred) for pexample in examples]):
-                print(f"Cannot add safe instruction predicate to {pred.lvar} as an example violates it.")
+            violating_examples = [(i, pexample) for i, pexample in enumerate(examples) if not pexample.does_predicate_hold(safe_pred)]
+            if violating_examples:
+                var_name = state.name_of(pred.lvar)
+                logger.info(f"Cannot add safe instruction predicate to {pred.lvar} ({var_name}): {len(violating_examples)} examples violate it: {[hex(pexample.value_of(pred.lvar)) for _, pexample in violating_examples]}")
                 continue
             else:
-                print(f"Adding safe instruction predicate to {pred.lvar}")
+                var_name = state.name_of(pred.lvar)
                 smt = safe_pred.to_smt(state).var
                 solver.assertFormula(smt)
                 parse_map[hash(smt)] = safe_pred
@@ -282,7 +285,7 @@ async def synthesize_target_async(
         solver.setOption("minimal-unsat-cores", "true")
         solver.setOption("produce-models", "true")
 
-        solver.push()
+        # solver.push()
 
         parse_map = dict()
 
@@ -304,36 +307,40 @@ async def synthesize_target_async(
                     continue
                 else:
                     logger.debug(f"  - {str(predicate)} : Skip {str(pred_eq_const)}")
-            
+
         solver.assertFormula(predicate.to_smt(state).var)
         parse_map[hash(predicate.to_smt(state).var)] = predicate
 
         solver.assertFormula(predicate.to_smt(next_state).bnot().var)
-        awaitables.append(add_telementry_record(collection, predicate, 'smt_start', time.time()))
-        if solver.checkSat().isUnsat():
+        awaitables.append(add_telementry_record(mongo_collection, predicate, 'smt_start', time.time()))
+
+        if solver.checkSat().isUnsat(): # bad = 1, ct hold
             core = solver.getUnsatCore()
-            awaitables.append(add_telementry_record(collection, predicate, 'smt_end', time.time()))
+            awaitables.append(add_telementry_record(mongo_collection, predicate, 'smt_end', time.time()))
             invar = [parse_map[hash(smt)] for smt in core if hash(smt) in parse_map]
             set_result(result_map, predicate, pickle.dumps(invar))
             return invar, predicate
         else:
-            awaitables.append(add_telementry_record(collection, predicate, 'smt_end', time.time()))
+            awaitables.append(add_telementry_record(mongo_collection, predicate, 'smt_end', time.time()))
 
+            # add safe instruction predicates to shrink the search space
             add_safe_instruction_preds(predicate_set, parse_map, examples, state, solver)
 
-            awaitables.append(add_telementry_record(collection, predicate, 'smt_start', time.time()))
-            if solver.checkSat().isUnsat():
+            awaitables.append(add_telementry_record(mongo_collection, predicate, 'smt_start', time.time()))
+            if solver.checkSat().isUnsat(): # bad = 1, ct hold
                 core = solver.getUnsatCore()
-
-                awaitables.append(add_telementry_record(collection, predicate, 'smt_end', time.time()))
-
+                awaitables.append(add_telementry_record(mongo_collection, predicate, 'smt_end', time.time()))
                 invar = [parse_map[hash(smt)] for smt in core if hash(smt) in parse_map]
                 set_result(result_map, predicate, pickle.dumps(invar))
                 return invar, predicate
-            else:
-                awaitables.append(add_telementry_record(collection, predicate, 'smt_end', time.time()))
+            else: # bad = 0, ct not hold
+                awaitables.append(add_telementry_record(mongo_collection, predicate, 'smt_end', time.time()))
                 lvar = state.name_of(predicate.lvar)
                 logger.warning(f"Solver returned SAT for {predicate} ({lvar})")
+                
+                # Get the complete model
+                model = solver.getModel([], [state[var_idx].var for var_idx in state._state])
+                logger.info(f"[*] {predicate.pretty_print(state)} counterexample model: {model}")
                 set_result(result_map, predicate, pickle.dumps(False))
                 # solver.pop()
                 return False, predicate
@@ -342,40 +349,41 @@ async def synthesize_target_async(
     ### Body of the synthesis flow starts here
     ### =================================================================================================
 
-    logger.info(f"Synthesizing {predicate}")
-    cached_result = get_result(result_map, predicate)
+    cached_result = get_result(redis_db, predicate)
     if cached_result is not None:
-        logger.info(f"Found cached for {str(predicate)}")
-        awaitables.append(add_telementry_record(collection, predicate, 'return_memoized', time.time()))
+        logger.info(f"[-] Synthesized {predicate} (cached)")
+        awaitables.append(add_telementry_record(mongo_collection, predicate, 'return_memoized', time.time()))
         await asyncio.gather(*awaitables)
         return cached_result, predicate
 
     prgm, state, next_state = init(prgm_str)
+    logger.info(f"[-] Synthesize {predicate}, {predicate.pretty_print(state)}")
     solver = prgm.slv.solver
 
-    awaitables.append(add_telementry_record(collection, predicate, 'deps_start', time.time()))
+    awaitables.append(add_telementry_record(mongo_collection, predicate, 'deps_start', time.time()))
     deps = get_deps(prgm, predicate, state, next_state)
-    awaitables.append(add_telementry_record(collection, predicate, 'deps_end', time.time()))
+    awaitables.append(add_telementry_record(mongo_collection, predicate, 'deps_end', time.time()))
 
     # This predicate holds true trivially as there are no dependencies
     if not deps:
-        set_result(result_map, predicate, pickle.dumps(True))
-        awaitables.append(add_telementry_record(collection, predicate, 'return_trivial', time.time()))
+        logger.debug(f"Predicate {predicate} has no dependencies - trivially true")
+        set_result(redis_db, predicate, pickle.dumps(True))
+        awaitables.append(add_telementry_record(mongo_collection, predicate, 'return_trivial', time.time()))
         await asyncio.gather(*awaitables)
-        return [], predicate
+        return True, predicate
 
-    awaitables.append(add_telementry_record(collection, predicate, 'predicate_start', time.time()))
+    awaitables.append(add_telementry_record(mongo_collection, predicate, 'predicate_start', time.time()))
     predicate_set = make_predicate_set(deps, state, examples)
-    awaitables.append(add_telementry_record(collection, predicate, 'predicate_end', time.time()))
+    awaitables.append(add_telementry_record(mongo_collection, predicate, 'predicate_end', time.time()))
 
-    invar, predicate = unsat_produce_abduct(solver, predicate, predicate_set, examples, state, next_state, result_map)
+    invar, predicate = unsat_produce_abduct(solver, predicate, predicate_set, examples, state, next_state, redis_db)
 
     if invar is False:
-        awaitables.append(add_telementry_record(collection, predicate, 'return_fail', time.time()))
+        awaitables.append(add_telementry_record(mongo_collection, predicate, 'return_fail', time.time()))
         await asyncio.gather(*awaitables)
         return False, predicate
     
-    awaitables.append(add_telementry_record(collection, predicate, 'return_success', time.time()))
+    awaitables.append(add_telementry_record(mongo_collection, predicate, 'return_success', time.time()))
     _results = await asyncio.gather(*awaitables)
 
     return invar, predicate
@@ -401,7 +409,7 @@ def maybe_spawn_tasks(
     force: bool=True,
     inst_spec_p: str=None,
     safe_insts: List[str]=None,
-    collection=None,
+    mongo_collection=None,
 ):
     for pred in preds:
         key = str(pred)
@@ -424,25 +432,30 @@ def maybe_spawn_tasks(
 
             # Add a record to stats to indicated that a task was queued
             loop = asyncio.get_event_loop()
-            loop.run_until_complete(add_telementry_record(collection, pred, 'queued', time.time()))
+            loop.run_until_complete(add_telementry_record(mongo_collection, pred, 'queued', time.time()))
 
 
 def dfs_no_recurse(rocket: str, positive_examples: List[ConcreteExample], top_pred: Predicate, inst_spec_p: str, safe_insts: List[str]) -> bool:
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
-    result_map = redis.Redis(host=REDIS_HOST, port=REDIS_PORT)
+    redis_db = redis.Redis(host=REDIS_HOST, port=REDIS_PORT)
+    # phantom: Remove this
+    redis_db.flushdb()
+
     mongo_client = AsyncIOMotorClient(MONGO_URL)
-    db = mongo_client['veloct-stats']
-    collection = db[MONGO_COLLECTION]
+    mongo_db = mongo_client['veloct-stats']
+    mondo_collection = mongo_db[MONGO_COLLECTION]
 
     priorities = dict()
     running_tasks = []
     in_flight = set()
     dependency_map = {}
 
+    dummy_state = BtorPrgm(rocket).blank_state()
+
     maybe_spawn_tasks(
-        rocket, positive_examples, [top_pred], result_map, running_tasks, in_flight, inst_spec_p=inst_spec_p, safe_insts=safe_insts, collection=collection,
+        rocket, positive_examples, [top_pred], redis_db, running_tasks, in_flight, inst_spec_p=inst_spec_p, safe_insts=safe_insts, mongo_collection=mondo_collection,
     )
 
     while running_tasks:
@@ -461,11 +474,11 @@ def dfs_no_recurse(rocket: str, positive_examples: List[ConcreteExample], top_pr
 
             if invar is True:
                 # Trivially true result. No need to do anything.
-                logger.debug(f"{pkey} is trivially true.")
+                logger.info(f"[+] {pred.pretty_print(dummy_state)} trivially true.")
                 continue
 
             if invar is False:
-                logger.debug(f"{pkey} does not have a solution!")
+                logger.info(f"[!] {pred.pretty_print(dummy_state)} violated!")
                 # Respawn the tasks that were dependent on this task returning a result so that they can be re-synthesized
                 # If the task has no dependents, then it is a top-level predicate we were trying to synthesize and it failed, return False
                 if pkey not in dependency_map:
@@ -475,25 +488,25 @@ def dfs_no_recurse(rocket: str, positive_examples: List[ConcreteExample], top_pr
                 
                 # Delete the results of all dependent tasks so that they can regenerate their solutions
                 for dep in dependency_map[pkey]:
-                    original_solution = result_map.get(str(dep))
+                    original_solution = redis_db.get(str(dep))
                     if original_solution is True:
                         # Trivial task, no need to delete and re-run
                         continue
 
                     if original_solution:
                         # Original solution is something other than None or False.
-                        result_map.delete(str(dep))
+                        redis_db.delete(str(dep))
 
                 maybe_spawn_tasks(
                     rocket,
                     positive_examples,
                     dependency_map[pkey],
-                    result_map,
+                    redis_db,
                     running_tasks,
                     in_flight,
                     inst_spec_p=inst_spec_p,
                     safe_insts=safe_insts,
-                    collection=collection,
+                    mongo_collection=mondo_collection,
                 )
                 continue
 
@@ -506,29 +519,29 @@ def dfs_no_recurse(rocket: str, positive_examples: List[ConcreteExample], top_pr
             for child in invar:
                 # We have no yet processed the child's result. Therefore, we will not lookup its map.
                 # In case the child (eventually or already has) failed, the child will be responsible to respawn the task.
-                cached = get_completed_result(in_flight, result_map, child)
+                cached = get_completed_result(in_flight, redis_db, child)
                 if cached is False:
                     solution_is_valid = False
                     break
 
             if not solution_is_valid:
                 # Delete the result of current task
-                result_map.delete(pkey)
+                redis_db.delete(pkey)
 
                 # retry the current task
                 maybe_spawn_tasks(
                     rocket,
                     positive_examples,
                     [pred],
-                    result_map,
+                    redis_db,
                     running_tasks,
                     in_flight,
                     inst_spec_p=inst_spec_p,
                     safe_insts=safe_insts,
-                    collection=collection,
+                    mongo_collection=mondo_collection,
                 )
             else:
-                logger.debug(f"Got valid solution for {pkey} : {invar}")
+                logger.info(f"[+] {pred.pretty_print(dummy_state)} solved with {[inv.pretty_print(dummy_state) for inv in invar]}")
                 # We have a valid solution. Add dependencies to the dependency map.
                 for child in invar:
                     key = str(child)
@@ -542,27 +555,27 @@ def dfs_no_recurse(rocket: str, positive_examples: List[ConcreteExample], top_pr
                     if key.startswith("impl"):
                         base_key, const_mask = key.rsplit("_", 1)
                         const, mask = const_mask.split(",")
-                        tried_consts = result_map.get(base_key)
+                        tried_consts = redis_db.get(base_key)
                         if tried_consts:
                             tried_consts = pickle.loads(tried_consts)
                         else:
                             tried_consts = set()
                         mask = int(mask) if mask != 'None' else None
                         tried_consts.add((int(const), mask))
-                        result_map[base_key] = pickle.dumps(tried_consts)
+                        redis_db[base_key] = pickle.dumps(tried_consts)
                         
                 # Spawn tasks for children if we haven't already
                 maybe_spawn_tasks(
                     rocket,
                     positive_examples,
                     invar,
-                    result_map,
+                    redis_db,
                     running_tasks,
                     in_flight,
                     force=False,
                     inst_spec_p=inst_spec_p,
                     safe_insts=safe_insts,
-                    collection=collection,
+                    mongo_collection=mondo_collection,
                 )
 
     logger.info("[*] All invariants synthesized")
@@ -616,7 +629,6 @@ inst_starts = {
 
     "slti": CMP_I_INST,
     "sltiu": CMP_I_INST,
-
 }
 
 app = typer.Typer()
@@ -708,12 +720,12 @@ def get_invar(
         elif isinstance(pred, EqPredConst):
             lines.append(f"\t⋀ {state.rvarmap[pred.lvar]} := {pred.val}")
         elif isinstance(pred, IsSafeInstrPred):
-            lines.append(f"\t⋀ {state.rvarmap[pred.lvar]} ∈ Safe")
+            lines.append(f"\t⋀ {state.rvarmap[pred.lvar]} ∈ Safe Instructions")
         else:
             raise ValueError(f"Unknown predicate type: {type(pred)}")
 
     print("\n".join(sorted(lines)))
-    get_start_end_time(top_pred)
+    # get_start_end_time(top_pred)
     
 
 def get_start_end_time(top_pred):
