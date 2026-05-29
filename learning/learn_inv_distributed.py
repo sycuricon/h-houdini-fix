@@ -270,6 +270,7 @@ async def synthesize_target_async(
                 continue
             else:
                 var_name = state.name_of(pred.lvar)
+                logger.info(f"Adding safe instruction predicate to {var_name}")
                 smt = safe_pred.to_smt(state).var
                 solver.assertFormula(smt)
                 parse_map[hash(smt)] = safe_pred
@@ -683,7 +684,7 @@ def learn_invariant(
 
 
 @app.command()  
-def get_invar(
+def get_invariant(
     prgm_file: Annotated[str, typer.Argument(help="The path to the program file in btor format")]="./targets/rocket.btor",
     instr_spec: Annotated[str, typer.Argument(help="RISCV Instruction specification file")]="./spec/instr_dict.yaml",
     safe_instructions: Annotated[List[str], typer.Argument(help="List of safe instructions")]=None,
