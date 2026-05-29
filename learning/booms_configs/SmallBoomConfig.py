@@ -10,7 +10,7 @@ CMP_I_INST = 64712
 
 FORWARD_STEP = 34
 
-BOOM_BTOR_FILE_NAME = "targets/smallboomcore.btor"
+BOOM_BTOR_FILE_NAME = "./targets/smallboomcore.btor"
 BOOM_LOG_FOLDER = "./pexs/logs-smallboom/"
 
 inst_starts = {
@@ -81,10 +81,12 @@ prs2_mask = [
 ]
 
 rob_regex = [
-    
+    ("rob_rob_val_{idx}", "^rob_rob_uop_{idx}_(?!\d)", range(32)),
 ]
 rob_exact = [
-    
+    ("rob_rob_val_{idx}", "rob_rob_bsy_{idx}", range(32)),
+    ("rob_rob_val_{idx}", "rob_rob_exception_{idx}", range(32)),
+    ("rob_rob_val_{idx}", "rob_rob_predicated_{idx}", range(32)),
 ]
 
 # fu_vars = [3208, 3247, 3278, 3310, 3342, 3374, 3406, 3438, 3791, 3771, 3751, 3731, 3711, 3691, 3671, 3535, 11947, 11922, 11897, 11872, 11847, 11822, 11797, 11759, 12232, 12224, 12216, 1613, 4817, 12096, 11762, 795, 2536]

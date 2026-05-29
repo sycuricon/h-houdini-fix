@@ -132,11 +132,11 @@ async def synthesize_target_async(
     result_map = redis.Redis(host=redis_host, port=REDIS_PORT)
 
     mongo_client = AsyncIOMotorClient(MONGO_URL)
-    db = mongo_client['veloct-stats']
-    collection = db[MONGO_COLLECTION]
+    mongo_db = mongo_client['veloct-stats']
+    mongo_collection = mongo_db[MONGO_COLLECTION]
     awaitables = []
 
-    awaitables.append(add_telementry_record(collection, predicate, 'start', time.time()))
+    awaitables.append(add_telementry_record(mongo_collection, predicate, 'start', time.time()))
     
     root = logger.getLogger()
     root.setLevel(DEBUG_LEVEL)
@@ -269,22 +269,25 @@ async def synthesize_target_async(
                 continue
             # Check if all the examples satisfy the predicate
             safe_pred = IsSafeInstrPred(pred.lvar)
-            if any([not pexample.does_predicate_hold(safe_pred) for pexample in examples]):
-                print(f"Cannot add safe instruction predicate to {pred.lvar} as an example violates it.")
+            violating_examples = [pexample for pexample in examples if not pexample.does_predicate_hold(safe_pred)]
+            if violating_examples:
+                var_name = state.name_of(pred.lvar)
+                logger.info(f"Cannot add safe instruction predicate to {pred.lvar} ({var_name}): {len(violating_examples)} examples violate it: {[hex(pexample.value_of(pred.lvar)) for pexample in violating_examples]}")
                 continue
             else:
-                print(f"Adding safe instruction predicate to {pred.lvar}")
+                var_name = state.name_of(pred.lvar)
+                logger.info(f"Adding safe instruction predicate to {var_name}")
                 smt = safe_pred.to_smt(state).var
                 solver.assertFormula(smt)
                 parse_map[hash(smt)] = safe_pred
 
     def set_solver_options(solver: cvc5.Solver):
         solver.setOption("produce-unsat-cores", "true")
-        solver.setOption("bitblast", "eager")
+        solver.setOption("bitblast", "lazy")
         solver.setOption("incremental", "false")
         solver.setOption("sygus", "false")
         solver.setOption("minimal-unsat-cores", "true")
-        solver.setOption("produce-models", "false")
+        solver.setOption("produce-models", "true")
         solver.setOption("rlimit-per", "1000000")
     
     def unsat_produce_abduct(solver: cvc5.Solver, predicate: Predicate, predicate_set: DiscoveredPredicates, examples: List[ConcreteExample], state: BtorState, next_state: BtorState, result_map: redis.Redis) -> Tuple[Union[Invariant, bool], Predicate]:  
@@ -312,7 +315,19 @@ async def synthesize_target_async(
 
 
         safe_microops = [0] + list(range(4, 14)) + list(range(14, 24)) + [39] + list(range(43, 52))
-        safe_microops = list(set([15, 16, 21, 19, 20, 5, 8, 7, 6, 14, 23, 22, 11, 13, 12, 4, 17, 18, 9, 10, 52, 53, 54, 55]))
+        # ADD 15 SUB 16 XOR 21 AND 19 OR 20 ADDI 5 XORI 8 ORI 7 ANDI 6
+        # SLL 14 SRL 23 SRA 22 SLLI 11 SRLI 13 SRAI 12
+        # LUI 4 SLT 17 SLTU 18 SLTI 9 SLTIU 10 
+        # MUL 52 MULH 53 MULHU 54 MULHSU 55 
+        # AUIPC 39
+        # safe_microops = list(set([15, 16, 21, 19, 20, 5, 8, 7, 6, 14, 23, 22, 11, 13, 12, 4, 17, 18, 9, 10, 52, 53, 54, 55]))
+        safe_microops = list(set([15, 16, 21, 19, 20, 5, 8, 7, 6, 14, 23, 22, 11, 13, 12, 4, 17, 18, 9, 10, 52, 53, 54, 55, 39]))
+        # safe_microops = list(set([15, 5]))
+        # safe_microops = list(set([39, 5]))
+
+        # Nop 0 ALU 1 JMP 2 MUL 8
+        # safe_fucodes = [0, 1, 8]
+        safe_fucodes = [0, 1, 2, 8]
 
         uopc_vars = boom.uopc_vars 
         fu_vars = boom.fu_vars
@@ -340,27 +355,25 @@ async def synthesize_target_async(
                     not pexample.does_predicate_hold(pred_eq_set)
                     for pexample in examples
                 ]):
-                    logger.warning(f"Predicate for Safe uOPS {eq.lvar} {str(pred_eq_set)} does not hold for all examples")
-                    logger.warning(f"  - Allowed values: {set(predicate_set.allowed_values[(eq.lvar, eq.rvar)])}")
+                    logger.warning(f"Predicate for Safe uOPS {pred_eq_set.pretty_print(state)} does not hold for all examples, allowed values: {set(predicate_set.allowed_values[(eq.lvar, eq.rvar)])}")
                     continue
                 pred_eq_set = EqPredConstSet(eq.lvar, safe_microops)
                 smt = pred_eq_set.to_smt(state).var
                 solver.assertFormula(smt)
-                logger.debug(f"Adding Safe uOps constraint {eq.lvar}")
+                logger.debug(f"Adding Safe uOps constraint {state.name_of(eq.lvar)}")
                 parse_map[hash(smt)] = pred_eq_set
             elif eq.lvar in fu_vars:
-                pred_eq_set = EqPredConstSet(eq.lvar, [0, 1, 8], cond=(fu_vars[eq.lvar], 0))
+                pred_eq_set = EqPredConstSet(eq.lvar, safe_fucodes, cond=(fu_vars[eq.lvar], 0))
                 if any([
                     not pexample.does_predicate_hold(pred_eq_set)
                     for pexample in examples
                 ]):
-                    logger.warning(f"Predicate for FU-constraint {str(pred_eq_set)} does not hold for all examples")
-                    logger.warning(f"  - Allowed values: {set(predicate_set.allowed_values[(eq.lvar, eq.rvar)])}")
+                    logger.warning(f"Predicate for FU-constraint {pred_eq_set.pretty_print(state)} does not hold for all examples, allowed values: {set(predicate_set.allowed_values[(eq.lvar, eq.rvar)])}")
                     continue
-                pred_eq_set = EqPredConstSet(eq.lvar, [0, 1, 8])
+                pred_eq_set = EqPredConstSet(eq.lvar, safe_fucodes)
                 smt = pred_eq_set.to_smt(state).var
                 solver.assertFormula(smt)
-                logger.debug(f"Adding FU constraint {eq.lvar}")
+                logger.debug(f"Adding FU constraint {state.name_of(eq.lvar)}")
                 parse_map[hash(smt)] = pred_eq_set
             elif len(allowed_values) == 1 and get_var_sort(eq.lvar, state).getBitVectorSize() < MAX_CTRL_WIDTH:
                 # NOTE: This is a hack to synthesize more precise predicates. Not sure if we should keep.
@@ -373,7 +386,7 @@ async def synthesize_target_async(
                     parse_map[hash(smt)] = pred_eq_const
                     continue
                 else:
-                    logger.debug(f"  - {str(predicate)} : Skip {str(pred_eq_const)}")
+                    logger.debug(f"Predicate for constant {pred_eq_const.pretty_print(state)} does not hold based on cache, tried value: {value}")
             
             if eq.lvar in fu_vars.values():
                 if eq.lvar in boom.fu_state_vars:
@@ -385,12 +398,11 @@ async def synthesize_target_async(
                     not pexample.does_predicate_hold(pred_eq_set)
                     for pexample in examples
                 ]):
-                    logger.warning(f"Predicate for state-constraint {str(pred_eq_set)} does not hold for all examples")
-                    logger.warning(f"  - Allowed values: {set(predicate_set.allowed_values[(eq.lvar, eq.rvar)])}")
+                    logger.warning(f"Predicate for state-constraint {pred_eq_set.pretty_print(state)} does not hold for all examples, allowed values: {set(predicate_set.allowed_values[(eq.lvar, eq.rvar)])}")
                     continue
                 smt = pred_eq_set.to_smt(state).var
                 solver.assertFormula(smt)
-                logger.debug(f"Adding state constraint {eq.lvar}")
+                logger.debug(f"Adding state constraint {state.name_of(eq.lvar)}")
                 parse_map[hash(smt)] = pred_eq_set
 
         solver.assertFormula(predicate.to_smt(state).var)
@@ -398,15 +410,15 @@ async def synthesize_target_async(
 
         solver.assertFormula(predicate.to_smt(next_state).bnot().var)
 
-        awaitables.append(add_telementry_record(collection, predicate, 'smt_start', time.time(), size=len(parse_map)))
+        awaitables.append(add_telementry_record(mongo_collection, predicate, 'smt_start', time.time(), size=len(parse_map)))
         if solver.checkSat().isUnsat():
             core = solver.getUnsatCore()
-            awaitables.append(add_telementry_record(collection, predicate, 'smt_end', time.time()))
+            awaitables.append(add_telementry_record(mongo_collection, predicate, 'smt_end', time.time()))
             invar = [parse_map[hash(smt)] for smt in core if hash(smt) in parse_map]
             set_result(result_map, predicate, pickle.dumps(invar))
             return invar, predicate
         else:
-            awaitables.append(add_telementry_record(collection, predicate, 'smt_end', time.time()))
+            awaitables.append(add_telementry_record(mongo_collection, predicate, 'smt_end', time.time()))
 
             # Recreate solver
             solver = Solver()
@@ -420,19 +432,22 @@ async def synthesize_target_async(
 
             add_safe_instruction_preds(predicate_set, parse_map, examples, state, solver)
 
-            awaitables.append(add_telementry_record(collection, predicate, 'smt_start', time.time(), size=len(parse_map)))
+            awaitables.append(add_telementry_record(mongo_collection, predicate, 'smt_start', time.time(), size=len(parse_map)))
             if solver.checkSat().isUnsat():
                 core = solver.getUnsatCore()
 
-                awaitables.append(add_telementry_record(collection, predicate, 'smt_end', time.time()))
+                awaitables.append(add_telementry_record(mongo_collection, predicate, 'smt_end', time.time()))
 
                 invar = [parse_map[hash(smt)] for smt in core if hash(smt) in parse_map]
                 set_result(result_map, predicate, pickle.dumps(invar))
                 return invar, predicate
             else:
-                awaitables.append(add_telementry_record(collection, predicate, 'smt_stop', time.time()))
+                awaitables.append(add_telementry_record(mongo_collection, predicate, 'smt_stop', time.time()))
                 lvar = state.name_of(predicate.lvar)
                 logger.warning(f"Solver returned SAT for {predicate} ({lvar})")
+                
+                model = solver.getModel([], [state[var_idx].var for var_idx in state._state])
+                logger.info(f"[*] {predicate.pretty_print(state)} counterexample model: {model}")
                 set_result(result_map, predicate, pickle.dumps(False))
                 # solver.pop()
                 return False, predicate
@@ -441,40 +456,40 @@ async def synthesize_target_async(
     ### Body of the synthesis flow starts here
     ### =================================================================================================
 
-    logger.info(f"Synthesizing {predicate}")
     cached_result = get_result(result_map, predicate)
     if cached_result is not None:
-        logger.info(f"Found cached for {str(predicate)}")
-        awaitables.append(add_telementry_record(collection, predicate, 'return_memoized', time.time()))
+        logger.info(f"[-] Synthesized {predicate} (cached)")
+        awaitables.append(add_telementry_record(mongo_collection, predicate, 'return_memoized', time.time()))
         await asyncio.gather(*awaitables)
         return cached_result, predicate
 
     prgm, state, next_state = init(prgm_str)
+    logger.info(f"[-] Synthesize {predicate}, {predicate.pretty_print(state)}")
     solver = prgm.slv.solver
 
-    awaitables.append(add_telementry_record(collection, predicate, 'deps_start', time.time()))
+    awaitables.append(add_telementry_record(mongo_collection, predicate, 'deps_start', time.time()))
     deps = get_deps(prgm, predicate, state, next_state)
-    awaitables.append(add_telementry_record(collection, predicate, 'deps_end', time.time()))
+    awaitables.append(add_telementry_record(mongo_collection, predicate, 'deps_end', time.time()))
 
     # This predicate holds true trivially as there are no dependencies
     if not deps:
         set_result(result_map, predicate, pickle.dumps(True))
-        awaitables.append(add_telementry_record(collection, predicate, 'return_trivial', time.time()))
+        awaitables.append(add_telementry_record(mongo_collection, predicate, 'return_trivial', time.time()))
         await asyncio.gather(*awaitables)
-        return [], predicate
+        return True, predicate
 
-    awaitables.append(add_telementry_record(collection, predicate, 'predicate_start', time.time()))
+    awaitables.append(add_telementry_record(mongo_collection, predicate, 'predicate_start', time.time()))
     predicate_set = make_predicate_set(deps, state, examples)
-    awaitables.append(add_telementry_record(collection, predicate, 'predicate_end', time.time()))
+    awaitables.append(add_telementry_record(mongo_collection, predicate, 'predicate_end', time.time()))
 
     invar, predicate = unsat_produce_abduct(solver, predicate, predicate_set, examples, state, next_state, result_map)
 
     if invar is False:
-        awaitables.append(add_telementry_record(collection, predicate, 'return_fail', time.time()))
+        awaitables.append(add_telementry_record(mongo_collection, predicate, 'return_fail', time.time()))
         await asyncio.gather(*awaitables)
         return False, predicate
     
-    awaitables.append(add_telementry_record(collection, predicate, 'return_success', time.time(), size=len(invar)))
+    awaitables.append(add_telementry_record(mongo_collection, predicate, 'return_success', time.time(), size=len(invar)))
     _results = await asyncio.gather(*awaitables)
 
     return invar, predicate
@@ -527,14 +542,17 @@ def maybe_spawn_tasks(
             loop.run_until_complete(add_telementry_record(collection, pred, 'queued', time.time()))
 
 
-def dfs_no_recurse(rocket: str, positive_examples: List[ConcreteExample], top_pred: Predicate, inst_spec_p: str, safe_insts: List[str]) -> bool:
+def dfs_no_recurse(boom: str, positive_examples: List[ConcreteExample], top_pred: Predicate, inst_spec_p: str, safe_insts: List[str]) -> bool:
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
-    result_map = redis.Redis(host=REDIS_HOST, port=REDIS_PORT)
+    redis_db = redis.Redis(host=REDIS_HOST, port=REDIS_PORT)
+    # phantom: Remove this
+    redis_db.flushdb()
+
     mongo_client = AsyncIOMotorClient(MONGO_URL)
-    db = mongo_client['veloct-stats']
-    collection = db[MONGO_COLLECTION]
+    mongo_db = mongo_client['veloct-stats']
+    mongo_collection = mongo_db[MONGO_COLLECTION]
 
     priorities = dict()
     running_tasks = []
@@ -542,9 +560,10 @@ def dfs_no_recurse(rocket: str, positive_examples: List[ConcreteExample], top_pr
     dependency_map = {}
 
     priorities[str(top_pred)] = 0
+    dummy_state = BtorPrgm(boom).blank_state()
 
     maybe_spawn_tasks(
-        rocket, positive_examples, [top_pred], result_map, running_tasks, in_flight, inst_spec_p=inst_spec_p, safe_insts=safe_insts, collection=collection,
+        boom, positive_examples, [top_pred], redis_db, running_tasks, in_flight, inst_spec_p=inst_spec_p, safe_insts=safe_insts, collection=mongo_collection,
     )
 
     while running_tasks:
@@ -564,11 +583,11 @@ def dfs_no_recurse(rocket: str, positive_examples: List[ConcreteExample], top_pr
 
             if invar is True:
                 # Trivially true result. No need to do anything.
-                logger.debug(f"{pkey} is trivially true.")
+                logger.info(f"[+] {pred.pretty_print(dummy_state)} trivially true.")
                 continue
 
             if invar is False:
-                logger.debug(f"{pkey} does not have a solution!")
+                logger.info(f"[!] {pred.pretty_print(dummy_state)} violated!")
                 # Respawn the tasks that were dependent on this task returning a result so that they can be re-synthesized
                 # If the task has no dependents, then it is a top-level predicate we were trying to synthesize and it failed, return False
                 if pkey not in dependency_map:
@@ -578,7 +597,7 @@ def dfs_no_recurse(rocket: str, positive_examples: List[ConcreteExample], top_pr
                 
                 # Delete the results of all dependent tasks so that they can regenerate their solutions
                 for dep in dependency_map[pkey]:
-                    original_solution = result_map.get(str(dep))
+                    original_solution = redis_db.get(str(dep))
                     original_solution = pickle.loads(original_solution) if original_solution else None
                     if isinstance(original_solution, bool):
                         # Trivial task, no need to delete and re-run
@@ -587,18 +606,18 @@ def dfs_no_recurse(rocket: str, positive_examples: List[ConcreteExample], top_pr
                     if original_solution is not None:
                         # Original solution is something other than None or False.
                         logger.debug(f"Deleting {dep} because {pkey} failed")
-                        result_map.delete(str(dep))
+                        redis_db.delete(str(dep))
 
                 maybe_spawn_tasks(
-                    rocket,
+                    boom,
                     positive_examples,
                     dependency_map[pkey],
-                    result_map,
+                    redis_db,
                     running_tasks,
                     in_flight,
                     inst_spec_p=inst_spec_p,
                     safe_insts=safe_insts,
-                    collection=collection,
+                    collection=mongo_collection,
                 )
                 continue
 
@@ -611,29 +630,29 @@ def dfs_no_recurse(rocket: str, positive_examples: List[ConcreteExample], top_pr
             for child in invar:
                 # We have no yet processed the child's result. Therefore, we will not lookup its map.
                 # In case the child (eventually or already has) failed, the child will be responsible to respawn the task.
-                cached = get_completed_result(in_flight, result_map, child)
+                cached = get_completed_result(in_flight, redis_db, child)
                 if cached is False:
                     solution_is_valid = False
                     break
 
             if not solution_is_valid:
                 # Delete the result of current task
-                result_map.delete(pkey)
+                redis_db.delete(pkey)
 
                 # retry the current task
                 maybe_spawn_tasks(
-                    rocket,
+                    boom,
                     positive_examples,
                     [pred],
-                    result_map,
+                    redis_db,
                     running_tasks,
                     in_flight,
                     inst_spec_p=inst_spec_p,
                     safe_insts=safe_insts,
-                    collection=collection,
+                    collection=mongo_collection,
                 )
             else:
-                logger.debug(f"Got valid solution for {pkey} : {invar}")
+                logger.info(f"[+] {pred.pretty_print(dummy_state)} solved with {[inv.pretty_print(dummy_state) for inv in invar]}")
                 # We have a valid solution. Add dependencies to the dependency map.
                 for child in invar:
                     key = str(child)
@@ -647,27 +666,27 @@ def dfs_no_recurse(rocket: str, positive_examples: List[ConcreteExample], top_pr
                     if key.startswith("impl"):
                         base_key, const_mask = key.rsplit("_", 1)
                         const, mask = const_mask.split(",")
-                        tried_consts = result_map.get(base_key)
+                        tried_consts = redis_db.get(base_key)
                         if tried_consts:
                             tried_consts = pickle.loads(tried_consts)
                         else:
                             tried_consts = set()
                         mask = int(mask) if mask != 'None' else None
                         tried_consts.add((int(const), mask))
-                        result_map[base_key] = pickle.dumps(tried_consts)
+                        redis_db[base_key] = pickle.dumps(tried_consts)
                         
                 # Spawn tasks for children if we haven't already
                 maybe_spawn_tasks(
-                    rocket,
+                    boom,
                     positive_examples,
                     invar,
-                    result_map,
+                    redis_db,
                     running_tasks,
                     in_flight,
                     force=False,
                     inst_spec_p=inst_spec_p,
                     safe_insts=safe_insts,
-                    collection=collection,
+                    collection=mongo_collection,
                 )
 
     logger.info("[*] All invariants synthesized")
@@ -745,7 +764,6 @@ def learn_invariant(
                 for name, idxs in state.pairmap.items():
                     if not name.startswith(entries_prefix):
                         continue
-
                     example._model[idxs[0]] = 0
                     example._model[idxs[1]] = 0
             else:
@@ -765,15 +783,13 @@ def learn_invariant(
                     for name, idxs in state.pairmap.items():
                         if not name.startswith(entries_prefix):
                             continue
-
                         example._model[idxs[0]] = 0
                         example._model[idxs[1]] = 0
-    
+
     for example in positive_examples:
         for name, idxs in state.pairmap.items():
             if not name.startswith("fp_pipeline_"):
                 continue
-
             example._model[idxs[0]] = 0
             example._model[idxs[1]] = 0
 
@@ -804,7 +820,6 @@ def learn_invariant(
                     if example._model[gold_lrs2_rtype] == 2:    # value 10, clear prs2 value
                         gold_prs2 = state.index_of(f"gold.{prs2}")
                         gate_prs2 = state.index_of(f"gate.{prs2}")
-
                         example._model[gold_prs2] = 0
                         example._model[gate_prs2] = 0
         
@@ -818,12 +833,11 @@ def learn_invariant(
                 gate_rob_val =  state.index_of(f"gate.{rob_val}") 
 
                 if example._model[gold_rob_val] != example._model[gate_rob_val]:
-                        print(entry[0])
+                    print(entry[0])
 
                 if example._model[gold_rob_val] == 0:
                     gold_rob_var =  state.index_of(f"gold.{rob_var}")
                     gate_rob_var =  state.index_of(f"gate.{rob_var}")  
-
                     example._model[gold_rob_var] = 0
                     example._model[gate_rob_var] = 0
 
@@ -840,13 +854,12 @@ def learn_invariant(
                 pattern = re.compile(rob_uop)
 
                 if example._model[gold_rob_val] != example._model[gate_rob_val]:
-                        print(entry[0])
+                    print(entry[0])
 
                 if example._model[gold_rob_val] == 0:
                     for name, idxs in state.pairmap.items():
                         if not pattern.match(name):
                             continue
-
                         example._model[idxs[0]] = 0
                         example._model[idxs[1]] = 0
 
@@ -854,7 +867,6 @@ def learn_invariant(
         #     var_name = "jmp_unit_alu_r_uops_0_dst_rtype"
         #     gold_lrs2_rtype = state.index_of(f"gold.{var_name}")
         #     gate_lrs2_rtype = state.index_of(f"gate.{var_name}")
-
         #     example._model[gold_lrs2_rtype] = 0
         #     example._model[gate_lrs2_rtype] = 0
         
@@ -862,7 +874,6 @@ def learn_invariant(
         #     var_name = "jmp_unit_alu_r_uops_0_pdst"
         #     gold_lrs2_rtype = state.index_of(f"gold.{var_name}")
         #     gate_lrs2_rtype = state.index_of(f"gate.{var_name}")
-
         #     example._model[gold_lrs2_rtype] = 0
         #     example._model[gate_lrs2_rtype] = 0
 
@@ -870,7 +881,6 @@ def learn_invariant(
         #     var_name = "jmp_unit_div_r_uop_dst_rtype"
         #     gold_lrs2_rtype = state.index_of(f"gold.{var_name}")
         #     gate_lrs2_rtype = state.index_of(f"gate.{var_name}")
-
         #     example._model[gold_lrs2_rtype] = 0
         #     example._model[gate_lrs2_rtype] = 0
         
@@ -878,14 +888,13 @@ def learn_invariant(
         #     var_name = "jmp_unit_div_r_uop_pdst"
         #     gold_lrs2_rtype = state.index_of(f"gold.{var_name}")
         #     gate_lrs2_rtype = state.index_of(f"gate.{var_name}")
-
         #     example._model[gold_lrs2_rtype] = 0
         #     example._model[gate_lrs2_rtype] = 0
 
 
     instruction_spec = yaml.safe_load(open(instr_spec))
     if not safe_instructions:
-        safe_instructions = list(boom.inst_starts.keys()) + ["addi"]
+        safe_instructions = list(boom.inst_starts.keys())
 
     # positive_examples_to_csv(positive_examples, state)
     # assert False
@@ -901,7 +910,7 @@ def learn_invariant(
 
 
 @app.command()  
-def get_invar(
+def get_invariant(
     prgm_file: Annotated[str, typer.Argument(help="The path to the program file in btor format")]=boom.BOOM_BTOR_FILE_NAME,
     instr_spec: Annotated[str, typer.Argument(help="RISCV Instruction specification file")]="./spec/instr_dict.yaml",
     safe_instructions: Annotated[List[str], typer.Argument(help="List of safe instructions")]=None,

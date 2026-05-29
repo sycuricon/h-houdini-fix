@@ -565,6 +565,22 @@ class BtorPrgm:
         logger.success("Checking invariant")
 
         if not self.slv.solver.checkSatAssuming(*assumps).isUnsat():
+            # Check which predicates are violated
+            violated_preds = []
+            for pred in invar:
+                pred_smt = pred.to_smt(next_state).var
+                pred_value = self.slv.solver.getValue(pred_smt)
+                if not pred_value.toPythonObj():
+                    violated_preds.append(pred.pretty_print(next_state))
+            
+            logger.error(f"Invariant violated! {len(violated_preds)} predicate(s) failed:")
+            for i, pred_str in enumerate(violated_preds, 1):
+                logger.error(f"  {i}. {pred_str}")
+            
+            # Get the complete model when invariant is violated
+            vars_list = [state[var_idx].var for var_idx in state._state]
+            model = self.slv.solver.getModel([], vars_list)
+            logger.error(f"Counterexample model:\n{model}")
             raise AssertionError("Invariant violated!")
         else:
             logger.success("Invariant holds")
